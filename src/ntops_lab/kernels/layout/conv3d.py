@@ -1,101 +1,73 @@
+"""Unit-stride 3-D convolution as one implicit matrix multiplication."""
+
 import functools
 
-import torch
-
 import ninetoothed
-import ninetoothed.language as ntl
+import torch
 from ninetoothed import Tensor
 
-INPUT_PRECISION_IEEE = 2
+from ..linear._batched_matmul import accumulate
+from .conv2d import _mm_arrangement
 
-def _mm_arrangement(input, other, output, input_precision, block_size_m=32, block_size_n=32, block_size_k=16):
-    output_arranged = output.tile((block_size_m, block_size_n))
 
-    input_arranged = input.tile((block_size_m, block_size_k))
-    input_arranged = input_arranged.tile((1, -1))
-    input_arranged = input_arranged.expand((-1, output_arranged.shape[1]))
-    input_arranged.dtype = input_arranged.dtype.squeeze(0)
+def _arrange(x, weight, bias, out, *, transposed):
+    if transposed:
+        # Reverse the filter in the layout so no flipped copy is allocated.
+        weight = weight.permute((1, 0, 2, 3, 4))[:, :, ::-1, ::-1, ::-1]
+        padding = tuple((k - 1, k - 1) for k in weight.shape[2:])
+        x = x.pad(((0, 0), (0, 0), *padding))
 
-    other_arranged = other.tile((block_size_k, block_size_n))
-    other_arranged = other_arranged.tile((-1, 1))
-    other_arranged = other_arranged.expand((output_arranged.shape[0], -1))
-    other_arranged.dtype = other_arranged.dtype.squeeze(1)
+    # A matrix row spans one receptive field across every input channel.
+    patches = x.tile((1, *weight.shape[1:]), strides=(-1, -1, 1, 1, 1), floor_mode=True)
+    patches = patches.squeeze(1)
+    patches.dtype = patches.dtype.squeeze(0)
+    patches = patches.ravel().flatten(end_dim=4).flatten(start_dim=1)
+    filters = weight.flatten(start_dim=1).permute((1, 0))
 
-    return input_arranged, other_arranged, output_arranged, input_precision
+    bias = bias[None, None, None, None, :].expand((out.shape[0], *out.shape[2:], -1))
+    bias = bias.flatten(end_dim=4).tile((32, 32))
+    result = out.permute((0, 2, 3, 4, 1)).flatten(end_dim=4)
+    patches, filters, result, _ = _mm_arrangement(patches, filters, result, None)
+    return patches, filters, bias, result
 
-def _mm_application(input, other, output, input_precision):
-    accumulator = ntl.zeros(output.shape, dtype=ntl.float32)
-    if input_precision == 2:
-        input_precision_: ntl.constexpr = "ieee"
-    else:
-        input_precision_: ntl.constexpr = "tf32"
-    for k in range(input.shape[0]):
-        accumulator += ntl.dot(input[k], other[k], input_precision=input_precision_)
-    output = accumulator
 
-def _conv2d_arrangement(input, weight, bias, output, input_precision, pad_h, pad_w):
-    input_arranged = input.pad(((0, 0), (0, 0), (pad_h, pad_h), (pad_w, pad_w)))
-    input_arranged = input_arranged.tile((1, *weight.shape[1:]), strides=(-1, -1, 1, 1), dilation=(1, 1, 1, 1), floor_mode=True)
-    input_arranged = input_arranged.squeeze(1)
-    input_arranged.dtype = input_arranged.dtype.squeeze(0)
-    input_arranged = input_arranged.ravel()
-    input_arranged = input_arranged.flatten(end_dim=3).flatten(start_dim=1)
+def _application(patches, filters, bias, out):
+    out = accumulate(patches, filters, out) + bias
 
-    weight_arranged = weight.flatten(start_dim=1).permute((1, 0))
-
-    bias_arranged = bias[None, :, None, None].expand((output.shape[0], -1, output.shape[2], output.shape[3]))
-    bias_arranged = bias_arranged.permute((0, 2, 3, 1)).flatten(end_dim=3)
-
-    output_arranged = output.permute((0, 2, 3, 1)).flatten(end_dim=3)
-
-    bias_arranged = bias_arranged.tile((32, 32))
-    input_arranged, weight_arranged, output_arranged, input_precision_arranged = _mm_arrangement(input_arranged, weight_arranged, output_arranged, input_precision)
-    return input_arranged, weight_arranged, bias_arranged, output_arranged, input_precision_arranged
-
-def _conv2d_application(input, weight, bias, output, input_precision):
-    mm_output = ntl.zeros(output.shape, dtype=ntl.float32)
-    _mm_application(input, weight, mm_output, input_precision)
-    output = mm_output + bias
 
 @functools.cache
-def _make_conv2d_kernel(pad_h, pad_w):
-    tensors = (
-        Tensor(4),
-        Tensor(4),
-        Tensor(1),
-        Tensor(4),
-        Tensor(0, constexpr=True, value=INPUT_PRECISION_IEEE),
-    )
+def _kernel(transposed):
     return ninetoothed.make(
-        functools.partial(_conv2d_arrangement, pad_h=pad_h, pad_w=pad_w),
-        _conv2d_application,
-        tensors,
-        kernel_name=f"ntops_lab_conv3d_conv2d_core_{pad_h}_{pad_w}",
+        functools.partial(_arrange, transposed=transposed),
+        _application,
+        (
+            Tensor(5),
+            Tensor(5),
+            Tensor(1),
+            Tensor(5),
+        ),
+        kernel_name="ntops_lab_conv_transpose3d" if transposed else "ntops_lab_conv3d",
         max_num_configs=1,
     )
 
-def _conv2d(input, weight, bias=None, padding=(0, 0)):
-    if bias is None:
-        bias = torch.zeros((weight.shape[0],), device=input.device, dtype=input.dtype)
-    pad_h, pad_w = padding
-    n, _, h, w = input.shape
-    k, _, r, s = weight.shape
-    out_h = h + 2 * pad_h - r + 1
-    out_w = w + 2 * pad_w - s + 1
-    out = torch.empty((n, k, out_h, out_w), device=input.device, dtype=input.dtype)
-    _make_conv2d_kernel(pad_h, pad_w)(input, weight, bias, out, INPUT_PRECISION_IEEE)
+
+def _conv3d(x, weight, bias, *, transposed):
+    channels, inputs = weight.shape[:2]
+    if transposed:
+        channels, inputs = inputs, channels
+    if x.shape[1] != inputs or bias.shape != (channels,):
+        raise ValueError("Convolution channel dimensions do not match.")
+    spatial = tuple(
+        n + k - 1 if transposed else n - k + 1
+        for n, k in zip(x.shape[2:], weight.shape[2:])
+    )
+    if min(spatial) <= 0:
+        raise ValueError("The convolution window must fit the input.")
+    out = torch.empty((x.shape[0], channels, *spatial), device=x.device, dtype=x.dtype)
+    if out.numel():
+        _kernel(transposed)(x, weight, bias, out)
     return out
 
+
 def run(*inputs):
-    x, w, b = inputs
-    n, _, d, h, ww = x.shape
-    k, _, t, _, _ = w.shape
-    out_d = d - t + 1
-    out = torch.empty((n, k, out_d, h - 2, ww - 2), device=x.device, dtype=x.dtype)
-    for od in range(out_d):
-        acc = None
-        for kt in range(t):
-            part = _conv2d(x[:, :, od + kt, :, :], w[:, :, kt, :, :], None, padding=(0, 0))
-            acc = part if acc is None else acc + part
-        out[:, :, od, :, :] = acc + b[None, :, None, None]
-    return out
+    return _conv3d(*inputs, transposed=False)

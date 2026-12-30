@@ -1,34 +1,44 @@
-import torch
-import ninetoothed
-import ninetoothed.language as ntl
-from ninetoothed import Tensor, block_size
+"""Contract the batch and inner axes of a sum of matrix products together."""
 
-BM = block_size(upper_bound=64)
-BN = block_size(upper_bound=64)
-BK = block_size(upper_bound=64)
+import ninetoothed
+import torch
+from ninetoothed import Tensor
+
+from ._batched_matmul import accumulate
+from .mm import BM, BN
+from .mm import arrangement as arrange_mm
+
 
 def arrangement(c, a, b, out):
-    out_arr = out.tile((BM, BN))
-    c_arr = c.tile((BM, BN))
-    a_arr = a.tile((BM, BK)).tile((1, -1)).expand((-1, out_arr.shape[1]))
-    a_arr.dtype = a_arr.dtype.squeeze(0)
-    b_arr = b.tile((BK, BN)).tile((-1, 1)).expand((out_arr.shape[0], -1))
-    b_arr.dtype = b_arr.dtype.squeeze(1)
-    return c_arr, a_arr, b_arr, out_arr
+    left = a.permute((1, 0, 2)).flatten(start_dim=1)
+    right = b.flatten(end_dim=2)
+    return c.tile((BM, BN)), *arrange_mm(left, right, out)
+
 
 def application(c, a, b, out):
-    acc = ntl.zeros(out.shape, dtype=ntl.float32)
-    for k in range(a.shape[0]):
-        acc += ntl.dot(a[k], b[k])
-    out = (c + acc).to(ntl.float16)
+    acc = accumulate(a, b, out)
+    out = c + acc
 
-kernel = ninetoothed.make(arrangement, application, (Tensor(2), Tensor(2), Tensor(2), Tensor(2)), kernel_name="ntops_lab_addbmm_2d")
+
+kernel = ninetoothed.make(
+    arrangement,
+    application,
+    (Tensor(2), Tensor(3), Tensor(3), Tensor(2)),
+    kernel_name="ntops_lab_addbmm",
+)
+
 
 def run(*inputs):
     c, a, b = inputs
-    out = c
-    for i in range(a.shape[0]):
-        next_out = torch.empty((a.shape[1], b.shape[2]), device=a.device, dtype=a.dtype)
-        kernel(out, a[i], b[i], next_out)
-        out = next_out
+    if (
+        a.shape[0] != b.shape[0]
+        or a.shape[2] != b.shape[1]
+        or c.shape != (a.shape[1], b.shape[2])
+    ):
+        raise ValueError("Expected compatible matrix sizes for addbmm.")
+    if not a.shape[0] or not a.shape[2]:
+        return c.clone()
+    out = torch.empty_like(c)
+    if out.numel():
+        kernel(c, a, b, out)
     return out

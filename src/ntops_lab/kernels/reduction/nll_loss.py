@@ -1,34 +1,33 @@
-import functools
+"""Read only the target class of each row."""
 
-import torch
 import ninetoothed
-import ninetoothed.language as ntl
-from ninetoothed import Tensor
+import torch
+from ninetoothed import Tensor, block_size
+
+ROWS = block_size()
 
 
-@functools.cache
-def _kernel(classes):
-    def arrangement(x, target_ids, class_ids, out):
-        return x.tile((1, classes)), target_ids.tile((1, classes)), class_ids.tile((1, classes)), out.tile((1,))
+def arrangement(x, target, out):
+    return x, target.tile((ROWS,)), out.tile((ROWS,))
 
-    def application(x, target_ids, class_ids, out):
-        selected = ntl.sum(x * (target_ids == class_ids), axis=1)
-        out = 0.0 - selected
 
-    return ninetoothed.make(
-        arrangement,
-        application,
-        (Tensor(2), Tensor(2), Tensor(2), Tensor(1)),
-        kernel_name=f"ntops_lab_nll_loss_c{classes}",
-        max_num_configs=1,
-    )
+def application(x, target, out):
+    out = 0.0 - x.source[out.offsets(0), target]
+
+
+kernel = ninetoothed.make(
+    arrangement,
+    application,
+    (Tensor(2), Tensor(1), Tensor(1)),
+    kernel_name="ntops_lab_nll_loss",
+)
 
 
 def run(*inputs):
     x, target = inputs
-    classes = x.shape[1]
-    target_ids = target.view(-1, 1).repeat(1, classes)
-    class_ids = torch.arange(classes, device=target.device, dtype=target.dtype).view(1, classes).repeat(x.shape[0], 1)
-    out = torch.empty((x.shape[0],), device=x.device, dtype=x.dtype)
-    _kernel(classes)(x, target_ids, class_ids, out)
+    if x.ndim != 2 or target.shape != (x.shape[0],):
+        raise ValueError("Expected one target per row.")
+    out = torch.empty(target.shape, device=x.device, dtype=x.dtype)
+    if out.numel():
+        kernel(x, target, out)
     return out

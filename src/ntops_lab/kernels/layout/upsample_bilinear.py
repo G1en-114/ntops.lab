@@ -1,62 +1,57 @@
+"""Bilinear sampling with aligned corners in one NineToothed kernel."""
+
 import functools
 
-import torch
 import ninetoothed
 import ninetoothed.language as ntl
-from ninetoothed import Tensor
+import torch
+from ninetoothed import Tensor, block_size
 
 from ._upsample_common import normalize_scale_factor
+
+BLOCK = block_size()
 
 
 def _align_corners_ratio(in_size, out_size):
     return 0.0 if out_size <= 1 else (in_size - 1.0) / (out_size - 1.0)
 
 
+def arrangement(x, out, ratio_h, ratio_w):
+    return x, out.flatten().tile((BLOCK,)), ratio_h, ratio_w
+
+
+def application(x, out, ratio_h, ratio_w):
+    n = out.offsets(0)
+    c = out.offsets(1)
+    src_y = out.offsets(2) * ratio_h
+    src_x = out.offsets(3) * ratio_w
+    y0 = src_y.to(ntl.int32)
+    x0 = src_x.to(ntl.int32)
+    y1 = ntl.minimum(y0 + 1, x.source.shape[2] - 1)
+    x1 = ntl.minimum(x0 + 1, x.source.shape[3] - 1)
+    fy = src_y - y0
+    fx = src_x - x0
+    top_left = x.source[n, c, y0, x0]
+    top_right = x.source[n, c, y0, x1]
+    bot_left = x.source[n, c, y1, x0]
+    bot_right = x.source[n, c, y1, x1]
+    top = top_left + (top_right - top_left) * fx
+    bottom = bot_left + (bot_right - bot_left) * fx
+    out = top + (bottom - top) * fy
+
+
 @functools.cache
-def _horizontal_kernel(in_w, out_w):
-    ratio = _align_corners_ratio(in_w, out_w)
-
-    def arrangement(x, temp, ratio):
-        x_arr = x[:, :, :, None, :].expand((-1, -1, -1, out_w, -1)).flatten(end_dim=4)
-        return x_arr.tile((1, in_w)), temp.flatten().tile((1,)), ratio
-
-    def application(x, temp, ratio):
-        src = temp.offsets(3) * ratio
-        diff = x.offsets(3) - src
-        dist = ntl.maximum(diff, 0.0 - diff)
-        weight = ntl.maximum(0.0, 1.0 - dist)
-        temp = ntl.sum(x * weight, axis=1)
-
+def _kernel(ratio_h, ratio_w):
     return ninetoothed.make(
         arrangement,
         application,
-        (Tensor(4), Tensor(4), Tensor(0, constexpr=True, value=ratio, name="ratio")),
-        kernel_name=f"ntops_lab_upsample_bilinear_horizontal_w{in_w}_to_{out_w}",
-        max_num_configs=1,
-    )
-
-
-@functools.cache
-def _vertical_kernel(in_h, out_h):
-    ratio = _align_corners_ratio(in_h, out_h)
-
-    def arrangement(temp, out, ratio):
-        temp_arr = temp[:, :, None, :, :].expand((-1, -1, out_h, -1, -1)).permute((0, 1, 2, 4, 3)).flatten(end_dim=4)
-        return temp_arr.tile((1, in_h)), out.flatten().tile((1,)), ratio
-
-    def application(temp, out, ratio):
-        src = out.offsets(2) * ratio
-        diff = temp.offsets(2) - src
-        dist = ntl.maximum(diff, 0.0 - diff)
-        weight = ntl.maximum(0.0, 1.0 - dist)
-        out = ntl.sum(temp * weight, axis=1)
-
-    return ninetoothed.make(
-        arrangement,
-        application,
-        (Tensor(4), Tensor(4), Tensor(0, constexpr=True, value=ratio, name="ratio")),
-        kernel_name=f"ntops_lab_upsample_bilinear_vertical_h{in_h}_to_{out_h}",
-        max_num_configs=1,
+        (
+            Tensor(4),
+            Tensor(4),
+            Tensor(0, constexpr=True, value=ratio_h, name="ratio_h"),
+            Tensor(0, constexpr=True, value=ratio_w, name="ratio_w"),
+        ),
+        kernel_name="ntops_lab_upsample_bilinear",
     )
 
 
@@ -72,8 +67,13 @@ def _output_hw(x, size, scale_factor):
 def run(*inputs, size=None, scale_factor=2):
     (x,) = inputs
     out_h, out_w = _output_hw(x, size, scale_factor)
-    temp = torch.empty((x.shape[0], x.shape[1], x.shape[2], out_w), device=x.device, dtype=x.dtype)
-    out = torch.empty((x.shape[0], x.shape[1], out_h, out_w), device=x.device, dtype=x.dtype)
-    _horizontal_kernel(x.shape[3], out_w)(x, temp, _align_corners_ratio(x.shape[3], out_w))
-    _vertical_kernel(x.shape[2], out_h)(temp, out, _align_corners_ratio(x.shape[2], out_h))
+    if min(out_h, out_w, x.shape[2], x.shape[3]) < 1:
+        raise ValueError("Spatial dimensions must be positive.")
+    ratio_h = _align_corners_ratio(x.shape[2], out_h)
+    ratio_w = _align_corners_ratio(x.shape[3], out_w)
+    out = torch.empty(
+        (x.shape[0], x.shape[1], out_h, out_w), device=x.device, dtype=x.dtype
+    )
+    if out.numel():
+        _kernel(ratio_h, ratio_w)(x, out, ratio_h, ratio_w)
     return out

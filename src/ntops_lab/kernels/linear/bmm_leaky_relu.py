@@ -1,35 +1,15 @@
-import torch
-import ninetoothed
 import ninetoothed.language as ntl
-from ninetoothed import Tensor, block_size
 
-BM = block_size(upper_bound=64)
-BN = block_size(upper_bound=64)
-BK = block_size(upper_bound=64)
+from ._batched_matmul import accumulate, launch, make_kernel
 
-def _arrange_matmul(a, b, out):
-    out_arr = out.tile((BM, BN))
-    a_arr = a.tile((BM, BK)).tile((1, -1)).expand((-1, out_arr.shape[1]))
-    a_arr.dtype = a_arr.dtype.squeeze(0)
-    b_arr = b.tile((BK, BN)).tile((-1, 1)).expand((out_arr.shape[0], -1))
-    b_arr.dtype = b_arr.dtype.squeeze(1)
-    return a_arr, b_arr, out_arr
-
-
-def arrangement(a, b, out):
-    return _arrange_matmul(a, b, out)
 
 def application(a, b, out):
-    acc = ntl.zeros(out.shape, dtype=ntl.float32)
-    for k in range(a.shape[0]):
-        acc += ntl.dot(a[k], b[k])
-    out = (ntl.where(acc > 0.0, acc, 0.01 * acc)).to(ntl.float16)
+    acc = accumulate(a, b, out)
+    out = (ntl.where(acc > 0.0, acc, 0.01 * acc)).to(out.dtype)
 
-kernel = ninetoothed.make(arrangement, application, (Tensor(2), Tensor(2), Tensor(2)), kernel_name="ntops_lab_bmm_leaky_relu_2d")
+
+kernel = make_kernel(application, "ntops_lab_bmm_leaky_relu")
+
 
 def run(*inputs):
-    a, b = inputs
-    out = torch.empty((a.shape[0], a.shape[1], b.shape[2]), device=a.device, dtype=a.dtype)
-    for i in range(a.shape[0]):
-        kernel(a[i], b[i], out[i])
-    return out
+    return launch(kernel, *inputs)
